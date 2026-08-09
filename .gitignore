@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+
+# Bot logs
+bot.log
+bot.log.old
+
+# Auto-generated debug frames (written during runs, incl. loss_button.png fallback)
+Blocks/
+
+# Calibration/analysis screenshots from development (not read at runtime)
+game_region.png
+game_region_crop.png
+game_region_crop_sel.png
+preview_region.png
+preview_zoom.png
+right_panel.png
+right_panel_edges.png
+right_panel_white.png
