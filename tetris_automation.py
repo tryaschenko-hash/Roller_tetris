@@ -199,6 +199,11 @@ def is_bg(c):
 def is_occupied(c):
     return not (is_empty(c) or is_bg(c))
 
+
+def _hex(c):
+    """Compact BGR->hex serialization for [replay] log lines."""
+    return "%02x%02x%02x" % tuple(int(v) for v in c)
+
 CELL_CROP_SIZE = 54
 TEMPLATE_MATCH_THRESHOLD = 0.5
 HIST_MATCH_THRESHOLD = 0.75
@@ -1007,6 +1012,14 @@ INIT_GROW_BELOW_BONUS = 50.0  # same-color cell below a same-color init (slide p
 INIT_COLUMN_BONUS = 30.0    # any same-color cell in an init's column (build the stack)
 INIT_MATCH_BONUS = 600.0    # a completed line that uses an init: ~3x a plain match (+300)
 
+# How the init-match bonus is counted. "run" = per maximal same-color run
+# through an init, scaled (L-3) like the line count (current). "window" = per
+# completed 4-cell window containing an init (the old behavior: a 5-run with
+# an edge init paid once, a mid-run init paid twice). Kept as a switch so the
+# offline replay (tests/replay_ab.py) can A/B the two against the same board
+# history — same pattern as LOOKAHEAD_WEIGHT.
+INIT_BONUS_MODE = "run"
+
 
 def eval_board(grid):
     """Score the board for color-matching Tetris.
@@ -1197,12 +1210,29 @@ def score_placement(grid, placed_cells, block_colors):
     # Bonus for completing a line that includes at least one initial cell.
     # In this game a match that uses an initial block is worth FAR more points
     # than a plain match, so it must dominate the score_placement decision.
-    # Counted per maximal run, scaled by length like the line count in
-    # eval_board — the old 4-cell-window loop paid a 5-run with an edge init
-    # only once (or an 8-run twice), disagreeing with the line count.
-    for run in match_runs(test):
-        if any(cell in initial_set for cell in run):
-            score += max(0, len(run) - 3) * INIT_MATCH_BONUS
+    # "run" mode: per maximal run, scaled by length like the line count in
+    # eval_board (a 5-run with an edge init pays 2x, an 8-run 5x). "window"
+    # mode: the old per-4-cell-window count (position-dependent, inconsistent
+    # with the line count). See INIT_BONUS_MODE.
+    if INIT_BONUS_MODE == "window":
+        for r in range(GRID_ROWS):
+            for c in range(GRID_COLS - 3):
+                win = test[r][c:c + 4]
+                if (all(is_occupied(x) for x in win)
+                        and all(color_similar(win[0], x) for x in win[1:])
+                        and any((r, cc) in initial_set for cc in range(c, c + 4))):
+                    score += INIT_MATCH_BONUS
+        for c in range(GRID_COLS):
+            for r in range(GRID_ROWS - 3):
+                win = [test[rr][c] for rr in range(r, r + 4)]
+                if (all(is_occupied(x) for x in win)
+                        and all(color_similar(win[0], x) for x in win[1:])
+                        and any((rr, c) in initial_set for rr in range(r, r + 4))):
+                    score += INIT_MATCH_BONUS
+    else:
+        for run in match_runs(test):
+            if any(cell in initial_set for cell in run):
+                score += max(0, len(run) - 3) * INIT_MATCH_BONUS
 
     # Center preference: slight bias toward middle columns
     avg_c = sum(c for _, c in placed_cells) / len(placed_cells)
@@ -1592,6 +1622,7 @@ def main():
     tracking = False
     tracked_key = None
     move_counter = 0
+    replay_step = 0
 
     while not exiting:
         if not running:
@@ -1702,6 +1733,10 @@ def main():
             stable_frames = 0
             tracking = False
             tracked_key = None
+            # A/B replay record: the initial board the level starts from, so an
+            # offline script can re-decide moves with alternative scoring weights.
+            print("[replay] init " + "/".join(
+                f"{ic['row']},{ic['col']},{_hex(ic['color'])}" for ic in initial_cells))
             mode = "AUTOMATION" if auto_mode else "OBSERVATION"
             print(f"--- {mode} MODE — playing now ---")
             continue
@@ -1862,6 +1897,24 @@ def main():
                         next_colors = detect_preview_colors(img)
                         placement = find_best_placement(grid, piece, next_colors)
                         if placement["placed"] is not None:
+                            # A/B replay record: the observed board BEFORE the
+                            # move, the current piece, the next-piece preview and
+                            # the chosen move. An offline script feeds the same
+                            # (board, piece, next) triple through a re-run of
+                            # find_best_placement with different scoring weights
+                            # and compares what each variant would have picked.
+                            cols = "/".join(",".join(_hex(cell) for cell in row) for row in grid)
+                            nc = ",".join(_hex(x) for x in next_colors) if next_colors else "None"
+                            pc = ",".join(_hex(x) for x in piece["colors"])
+                            pp = "".join(f"({r},{c})" for r, c in piece["cells"])
+                            dc = sorted(set(placement.get("drop_cols") or []))
+                            dcs = f"{dc[0]}" if len(dc) == 1 else f"{dc[0]}-{dc[1]}" if len(dc) == 2 else "?"
+                            plc = "".join(f"({r},{c})" for r, c in placement["placed"])
+                            print(f"[replay] step={replay_step} piece={pc} pcells={pp} next={nc} "
+                                  f"drop={dcs} rot={placement['rotations']} "
+                                  f"slide={placement['slide']:+d} placed={plc}")
+                            print(f"[replay] grid {cols}")
+                            replay_step += 1
                             execute_placement(piece, placement)
                             # Re-read the board right after the move and save a
                             # frame — diagnostics for phantom cells (occ was 8 in
