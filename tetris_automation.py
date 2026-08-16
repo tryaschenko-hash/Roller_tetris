@@ -9,6 +9,8 @@ import sys
 import ctypes
 from collections import defaultdict
 
+import ui_ocr
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 BLOCKS_DIR = os.path.join(SCRIPT_DIR, "Blocks")
 
@@ -79,12 +81,18 @@ _BG_ARR = np.array(BG_COLOR, dtype=np.int16)
 # === DYNAMIC SCREEN COORDINATES ===
 screen_origin_x = 0     # top-left of start screen on current display
 screen_origin_y = 0
+SCALE = 1.0             # render scale vs the 1920x1080 reference (1.0 = native)
 game_left = REF_GAME_LEFT
 game_top = REF_GAME_TOP
 game_w = REF_GAME_W
 game_h = REF_GAME_H
 col_centers = list(REF_CELL_CENTERS_X)
 row_centers = list(REF_CELL_CENTERS_Y)
+
+
+def _px(v):
+    """Scale a reference-pixel value to the current render scale."""
+    return int(round(v * SCALE))
 
 # One shared MSS session (creating it per grab is slow).
 _sct = mss.MSS()
@@ -102,40 +110,75 @@ def grab_rect(left, top, width, height):
                         cv2.COLOR_BGRA2BGR)
 
 
+# Reference Start button geometry (used to estimate render scale from the cyan
+# button fallback): 153x44 px, center at REF_BTN_CENTER.
+REF_BTN_W = 153
+_ORIGIN_SCALES = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5]
+
+
+def _match_start_at_scale(screen, tpl, s):
+    """Match a resized copy of the start screen; returns (score, x, y) or None."""
+    th, tw = tpl.shape[:2]
+    r = cv2.resize(tpl, (max(1, int(round(tw * s))), max(1, int(round(th * s)))))
+    if r.shape[0] > screen.shape[0] or r.shape[1] > screen.shape[1]:
+        return None
+    res = cv2.matchTemplate(screen, r, cv2.TM_CCOEFF_NORMED)
+    _, mv, _, ml = cv2.minMaxLoc(res)
+    return mv, ml[0], ml[1]
+
+
 def find_game_origin():
-    """Find where the game screen is on the current display by locating the start screen."""
-    global screen_origin_x, screen_origin_y
+    """Find where the game screen is on the current display by locating the
+    start screen. Searches at several render scales so a non-1920x1080 window
+    is detected too: the best scale becomes the global SCALE."""
+    global screen_origin_x, screen_origin_y, SCALE
     screen = grab_monitor()
 
-    start_btn = cv2.imread(os.path.join(SCRIPT_DIR, "start_btn.png"))
-    if start_btn is not None:
-        sh, sw = start_btn.shape[:2]
-        res = cv2.matchTemplate(screen, start_btn, cv2.TM_CCOEFF_NORMED)
-        _, mv, _, ml = cv2.minMaxLoc(res)
-        if mv > 0.5:
-            screen_origin_x, screen_origin_y = ml[0], ml[1]
-            print(f"Found game screen at ({screen_origin_x}, {screen_origin_y}) match={mv:.2f}")
+    tpl = cv2.imread(os.path.join(SCRIPT_DIR, "start_btn.png"))
+    if tpl is not None:
+        best = (0.0, 0, 0, 1.0)
+        for s in _ORIGIN_SCALES:
+            r = _match_start_at_scale(screen, tpl, s)
+            if r is not None and r[0] > best[0]:
+                best = (r[0], r[1], r[2], s)
+        # refine the winning scale with a fine grid
+        bs = best[3]
+        for s in [bs + 0.01 * i for i in range(-6, 7)]:
+            if s <= 0.4 or s >= 2.0 or s == bs:
+                continue
+            r = _match_start_at_scale(screen, tpl, s)
+            if r is not None and r[0] > best[0]:
+                best = (r[0], r[1], r[2], s)
+        mv, ox, oy, sc = best
+        if mv > 0.8:
+            screen_origin_x, screen_origin_y = int(ox), int(oy)
+            SCALE = max(0.5, min(2.0, sc))
+            print(f"Found game screen at ({screen_origin_x}, {screen_origin_y}) scale={SCALE:.2f} match={mv:.2f}")
             return True
 
     btn = find_cyan_button(screen)
     if btn is not None:
-        cx, cy, _, _ = btn
-        screen_origin_x = cx - REF_BTN_CENTER[0]
-        screen_origin_y = cy - REF_BTN_CENTER[1]
-        print(f"Estimated game screen origin from cyan button: ({screen_origin_x}, {screen_origin_y})")
+        cx, cy, w, _ = btn
+        SCALE = max(0.5, min(2.0, w / REF_BTN_W))
+        screen_origin_x = int(cx - REF_BTN_CENTER[0] * SCALE)
+        screen_origin_y = int(cy - REF_BTN_CENTER[1] * SCALE)
+        print(f"Estimated game screen origin from cyan button: ({screen_origin_x}, {screen_origin_y}) scale={SCALE:.2f}")
         return True
 
     print("Could not find game screen, using default coordinates")
     screen_origin_x, screen_origin_y = 0, 0
+    SCALE = 1.0
     return False
 
 
 def update_coords():
     global game_left, game_top, game_w, game_h, col_centers, row_centers
-    game_left = screen_origin_x + REF_GAME_LEFT
-    game_top = screen_origin_y + REF_GAME_TOP
-    col_centers = [screen_origin_x + REF_GAME_LEFT + x for x in REF_CELL_CENTERS_X]
-    row_centers = [screen_origin_y + REF_GAME_TOP + y for y in REF_CELL_CENTERS_Y]
+    game_left = screen_origin_x + _px(REF_GAME_LEFT)
+    game_top = screen_origin_y + _px(REF_GAME_TOP)
+    game_w = _px(REF_GAME_W)
+    game_h = _px(REF_GAME_H)
+    col_centers = [game_left + _px(x) for x in REF_CELL_CENTERS_X]
+    row_centers = [game_top + _px(y) for y in REF_CELL_CENTERS_Y]
 
 
 # === UTILITY ===
@@ -316,7 +359,9 @@ _win_btn_tpl_cache = None
 
 
 def _win_btn_template():
-    """Cached "Claim reward" button crop from win.png."""
+    """Cached "Claim reward" button crop from win.png (a 1:1 reference image,
+    so the crop region is NOT scaled; _btn_match resizes the live button to
+    match regardless of render scale)."""
     global _win_btn_tpl_cache
     if _win_btn_tpl_cache is None and WIN_TEMPLATE is not None:
         x, y, w, h = WIN_BTN_REGION
@@ -326,7 +371,7 @@ def _win_btn_template():
 
 def _end_button_region():
     """Game window plus a margin, where the end-of-level button must live."""
-    m = 60
+    m = _px(60)
     return (max(0, game_left - m), max(0, game_top - m),
             game_w + 2 * m, game_h + 2 * m)
 
@@ -335,7 +380,7 @@ def _looks_like_end_button(screen, btn):
     """Filter: wide cyan button at the bottom of the field area (where Claim
     and 'To games' appear). Rejects the narrow Start button and cell runs."""
     cx, cy, w, h = btn
-    if w < WIN_BTN_MIN_W or h <= 0:
+    if w < _px(WIN_BTN_MIN_W) or h <= 0:
         return False
     aspect = w / h
     if aspect < WIN_BTN_MIN_ASPECT or aspect > WIN_BTN_MAX_ASPECT:
@@ -467,7 +512,7 @@ def find_cyan_button(frame, region=None):
     for c in cnts:
         x, y, w, h = cv2.boundingRect(c)
         area = w * h
-        if area < BTN_MIN_AREA:
+        if area < BTN_MIN_AREA * SCALE * SCALE:
             continue
         aspect = w / h if h > 0 else 0
         if aspect < BTN_MIN_ASPECT or aspect > BTN_MAX_ASPECT:
@@ -493,7 +538,7 @@ def click_start():
     btn = find_cyan_button(capture_full(), region=_game_region())
     if btn is not None:
         cx, cy, w, h = btn
-        if w >= 220:
+        if w >= _px(220):
             print(f"  Wide cyan button ({w}x{h}) is NOT Start — skipping")
             return False
         pyautogui.click(cx, cy)
@@ -542,10 +587,12 @@ def _fit_regular_peaks(peaks, expected_count):
         return None
     best = None
     best_score = 1e18
+    spacing_lo, spacing_hi = _px(50), _px(90)
+    tol = _px(8)
     for i in range(len(peaks)):
         for j in range(i + 1, len(peaks)):
             spacing = (peaks[j] - peaks[i]) / (j - i)
-            if spacing < 50 or spacing > 90:
+            if spacing < spacing_lo or spacing > spacing_hi:
                 continue
             start = peaks[i] - i * spacing
             pred = [start + k * spacing for k in range(expected_count)]
@@ -562,7 +609,7 @@ def _fit_regular_peaks(peaks, expected_count):
                     if d < dmin:
                         dmin = d
                         kmin = k
-                if dmin < 8:
+                if dmin < tol:
                     used[kmin] = True
                     matched += 1
                 err += min(dmin, 12)
@@ -588,7 +635,7 @@ def detect_grid(img):
             (r >= TEAL_LO[2]) & (r <= TEAL_HI[2]))
 
     # Vertical lines: field x-range only (exclude right panel / next-piece area)
-    field_x0, field_x1 = 35, 612
+    field_x0, field_x1 = _px(35), _px(612)
     col_proj = teal[:, field_x0:field_x1].sum(axis=0).astype(np.int32)
     xpeaks = [p + field_x0 for p in _find_peaks(col_proj)]
     xlines = _fit_regular_peaks(xpeaks, 9)
@@ -596,15 +643,15 @@ def detect_grid(img):
         return None, None
 
     # Horizontal lines: exclude header (y > 55), restrict to field x-range
-    sub = teal[55:, field_x0:field_x1]
+    sub = teal[_px(55):, field_x0:field_x1]
     row_proj = sub.sum(axis=1).astype(np.int32)
-    ypeaks = [p + 55 for p in _find_peaks(row_proj)]
+    ypeaks = [p + _px(55) for p in _find_peaks(row_proj)]
     ylines10 = _fit_regular_peaks(ypeaks, 10)
     if ylines10 is None:
         return None, None
     spacing = float(np.median(np.diff(ylines10)))
     top = ylines10[0] - spacing
-    if top < 12 or top > 90:
+    if top < _px(12) or top > _px(90):
         return None, None
     ylines = [top] + ylines10
 
@@ -666,10 +713,12 @@ def detect_preview_colors(img):
     """Read the colors of the two preview squares (next piece) from the right
     panel. Returns (color_a, color_b) or None if either square is unreadable."""
     colors = []
-    for cx, cy in PREVIEW_CELLS_CROP:
+    half = _px(PREVIEW_SAMPLE_HALF)
+    step = max(1, _px(6))
+    for cx, cy in ((_px(v[0]), _px(v[1])) for v in PREVIEW_CELLS_CROP):
         pts = []
-        for dy in range(-PREVIEW_SAMPLE_HALF, PREVIEW_SAMPLE_HALF + 1, 6):
-            for dx in range(-PREVIEW_SAMPLE_HALF, PREVIEW_SAMPLE_HALF + 1, 6):
+        for dy in range(-half, half + 1, step):
+            for dx in range(-half, half + 1, step):
                 b, g, r_ = img[cy + dy, cx + dx]
                 c = (int(b), int(g), int(r_))
                 if not is_bg(c) and not is_empty(c):
@@ -1613,6 +1662,9 @@ def main():
     print(f"Saving block templates to: {BLOCKS_DIR}")
     print()
 
+    ui_ocr.init()
+    print(f"ui_ocr templates: {sorted(ui_ocr.STORE.templates)}")
+
     keyboard.on_press(hotkey_handler)
 
     initialized = False
@@ -1639,8 +1691,14 @@ def main():
             print("Initializing...")
             find_game_origin()
             update_coords()
+            ui_ocr.set_scale(SCALE)
             print(f"Game region: ({game_left},{game_top}) {game_w}x{game_h}")
-            print(f"Screen origin: ({screen_origin_x}, {screen_origin_y})")
+            print(f"Screen origin: ({screen_origin_x}, {screen_origin_y}) scale={SCALE:.2f}")
+            if SCALE < 0.9 or SCALE > 1.35:
+                print(f"  WARNING: render scale {SCALE:.2f} is outside the reliable band "
+                      f"0.9-1.35 (window much smaller/larger than 1920x1080). The timer/score "
+                      f"font may be unreadable at this size; the bot will skip OCR rather than "
+                      f"learn wrong glyphs.")
 
             # Wait until a FRESH game field is visible.
             # Start screen -> click Start -> countdown -> field.
@@ -1733,6 +1791,9 @@ def main():
             stable_frames = 0
             tracking = False
             tracked_key = None
+            ui_ocr.start_level()
+            last_ui_log = (None, None)
+            print("[ui] level started — learning timer/score templates")
             # A/B replay record: the initial board the level starts from, so an
             # offline script can re-decide moves with alternative scoring weights.
             print("[replay] init " + "/".join(
@@ -1754,6 +1815,10 @@ def main():
                 btn, label = end
                 cx, cy, w, h = btn
                 print(f"  End of level ({label}) — clicking button at ({cx},{cy}) {w}x{h}")
+                accepted = ui_ocr.finish_level()
+                if accepted:
+                    print(f"[ui] learned templates: {sorted(accepted)}")
+                print(f"[ui] final score={ui_score} timer={ui_timer}")
                 try:
                     os.makedirs(BLOCKS_DIR, exist_ok=True)
                     cv2.imwrite(os.path.join(BLOCKS_DIR, "frame_end_of_level.png"), capture_full())
@@ -1785,6 +1850,14 @@ def main():
             # it instead of a second MSS grab (halves per-frame capture cost).
             img = frame[game_top:game_top + game_h, game_left:game_left + game_w]
             grid = read_grid(img)
+
+            # UI OCR: read score + timer each frame (feeds the template learner
+            # so digits missing from ui_templates.json get learned from the
+            # 00:59 -> 00:00 countdown). Log only on change.
+            ui_score, ui_timer, _ = ui_ocr.observe(img)
+            if (ui_score, ui_timer) != last_ui_log:
+                print(f"[ui] score={ui_score} timer={ui_timer}")
+                last_ui_log = (ui_score, ui_timer)
 
             # Initial cells that got matched/cleared must stop paying init
             # bonuses, or the planner keeps committing to already-finished
